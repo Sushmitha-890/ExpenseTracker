@@ -1,27 +1,68 @@
 const express = require('express');
 const cors = require('cors');
-const bodyParser = require('body-parser');
-const { GoogleGenerativeAI } = require('@google/generative-ai');
+const mongoose = require('mongoose');
+const path = require('path');
+require('dotenv').config({ path: './config.env' });
 
+// Initialize express app
 const app = express();
+
+// Middleware
 app.use(cors());
-app.use(bodyParser.json());
+app.use(express.json());
+app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
-const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || 'AIzaSyBwISqWOsYPeL6KFhGCNQWe9TnHOcMDj3s');
+// MongoDB Connection
+mongoose
+    .connect(process.env.MONGODB_URI || "mongodb+srv://varshanthgowdaml:varsh%40567@cluster1v.lmz5b2w.mongodb.net/?retryWrites=true&w=majority&appName=Cluster1v", {
+        useNewUrlParser: true,
+        useUnifiedTopology: true,
+    })
+    .then(() => {
+        console.log('Database Connected');
+    })
+    .catch((err) => {
+        console.error('Connection Error: ', err);
+        process.exit(1);
+    });
 
-app.post('/simple-gemini-chat', async (req, res) => {
-  try {
-    const { message } = req.body;
-    if (!message) return res.status(400).json({ error: 'Message is required' });
-    const model = genAI.getGenerativeModel({ model: 'gemini-1.5-pro' });
-    const result = await model.generateContent(message);
-    const text = result.response.text();
-    res.json({ reply: text });
-  } catch (err) {
-    res.status(500).json({ error: 'Failed to get Gemini response', details: err.message });
-  }
+// Import and use routes
+const routes = require('./routes/route');
+app.use('/api', routes);
+
+// File cleanup routine
+const fs = require('fs');
+const uploadDir = path.join(__dirname, 'uploads');
+
+setInterval(() => {
+    const oneDay = 24 * 60 * 60 * 1000;
+    fs.readdir(uploadDir, (err, files) => {
+        if (err) return console.error('Error reading upload directory:', err);
+        
+        files.forEach(file => {
+            const filePath = path.join(uploadDir, file);
+            fs.stat(filePath, (err, stats) => {
+                if (err) return console.error('Error getting file stats:', err);
+                
+                const now = new Date().getTime();
+                const endTime = new Date(stats.ctime).getTime() + oneDay;
+                
+                if (now > endTime) {
+                    fs.unlink(filePath, err => {
+                        if (err) console.error('Error deleting old file:', err);
+                    });
+                }
+            });
+        });
+    });
+}, 24 * 60 * 60 * 1000);
+
+// Port configuration
+const port = process.env.PORT || 5000;
+
+// Start server
+app.listen(port, () => {
+    console.log(`Server is running on port: ${port}`);
 });
 
-app.listen(5050, () => {
-  console.log('Simple Gemini Chat backend running on port 5050');
-});
+module.exports = app;

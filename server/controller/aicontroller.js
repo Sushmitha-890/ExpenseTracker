@@ -1,132 +1,105 @@
 const { GoogleGenerativeAI } = require('@google/generative-ai');
 const Transaction = require('../models/model').Transaction;
 
-// Initialize Gemini API
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 
+// In-memory cooldown per user (can be moved to Redis for production)
+const cooldownMap = new Map();
+
 async function analyzeSpending(req, res) {
-    try {
-        // Get user's transactions
-        const transactions = await Transaction.find({ userId: req.user.userId })
-            .sort({ date: -1 })
-            .limit(50);
+  const userId = req.user.userId;
 
-        if (transactions.length === 0) {
-            return res.json({
-                analysis: "No transaction data available for analysis.",
-                recommendations: "Start tracking your expenses to get personalized insights."
-            });
-        }
+  // Limit to 1 request per 30 seconds per user
+  const now = Date.now();
+  const lastRequestTime = cooldownMap.get(userId) || 0;
+  const cooldown = 30000; // 30 seconds
 
-        // Process transactions for different classifications
-        const spendingByCategory = {};
-        const recurringTransactions = [];
-        const oneTimeTransactions = [];
-        let totalSpent = 0;
-        let totalIncome = 0;
+  if (now - lastRequestTime < cooldown) {
+    return res.status(429).json({
+      error: 'Please wait before requesting insights again.',
+      retryAfter: `${Math.ceil((cooldown - (now - lastRequestTime)) / 1000)}s`
+    });
+  }
 
-        transactions.forEach(transaction => {
-            const category = transaction.type || 'Uncategorized';
-            const amount = transaction.amount;
+  try {
+    const transactions = await Transaction.find({ userId }).sort({ date: -1 }).limit(50);
 
-            // Categorize spending and income
-            if (category === 'Income') {
-                totalIncome += amount;
-            } else {
-                spendingByCategory[category] = (spendingByCategory[category] || 0) + amount;
-                totalSpent += amount;
-            }
-
-            // Separate recurring and one-time transactions
-            if (transaction.isRecurring) {
-                recurringTransactions.push(transaction);
-            } else {
-                oneTimeTransactions.push(transaction);
-            }
-        });
-
-        // Create detailed prompt for Gemini
-        const prompt = `As an advanced financial analyst, provide a comprehensive analysis of the following transaction data:
-
-TRANSACTION DETAILS:
-${transactions.map(t => `
-Name: ${t.name}
-Type: ${t.type}
-Amount: $${t.amount}
-Date: ${new Date(t.date).toLocaleDateString()}
-Notes: ${t.notes.map(n => n.text).join(' ')}
----`).join('\n')}
-
-SUMMARY STATISTICS:
-Total Income: $${totalIncome}
-Total Expenses: $${totalSpent}
-Net Position: $${totalIncome - totalSpent}
-
-Spending by Category:
-${Object.entries(spendingByCategory)
-    .map(([category, amount]) => `${category}: $${amount}`)
-    .join('\n')}
-
-Please provide a detailed analysis in the following format:
-
-1. TRANSACTION CLASSIFICATION:
-- Analyze spending patterns across different categories
-- Identify high-value transactions and their context
-- Evaluate recurring vs one-time expenses
-- Create a spending hierarchy table
-
-2. FINANCIAL BEHAVIOR ANALYSIS:
-- Analyze the timing and frequency of transactions
-- Evaluate the balance between essential and discretionary spending
-- Assess investment and saving patterns
-- Identify emotional patterns in spending (based on transaction notes)
-
-3. RISK AND OPPORTUNITY ASSESSMENT:
-- Highlight potential areas of overspending
-- Identify opportunities for cost optimization
-- Assess the sustainability of spending patterns
-- Evaluate investment decisions
-
-4. DETAILED RECOMMENDATIONS:
-- Category-specific optimization strategies
-- Budgeting advice based on spending patterns
-- Investment and savings suggestions
-- Specific actionable steps for financial improvement
-
-5. FUTURE PLANNING:
-- Long-term financial strategy suggestions
-- Investment diversification recommendations
-- Risk management strategies
-- Future spending optimization opportunities
-
-Present the analysis in clear, professional language with specific examples from the transaction data. Include tables where appropriate for better visualization of data patterns.`;
-
-        // Call Gemini API
-        const model = genAI.getGenerativeModel({ model: "gemini-1.5-pro" });
-        const result = await model.generateContent(prompt);
-        const response = await result.response;
-        const text = response.text();
-
-        // Parse and structure the response
-        const sections = text.split(/\d\.\s+/).filter(Boolean);
-        
-        res.json({
-            transactionClassification: sections[0]?.trim() || '',
-            behaviorAnalysis: sections[1]?.trim() || '',
-            riskAssessment: sections[2]?.trim() || '',
-            recommendations: sections[3]?.trim() || '',
-            futurePlanning: sections[4]?.trim() || ''
-        });
-
-    } catch (error) {
-        console.error('Gemini API Error:', error);
-        res.status(500).json({ 
-            error: 'Failed to generate financial insights',
-            details: error.message
-        });
+    if (!transactions.length) {
+      return res.json({
+        transactionClassification: '',
+        behaviorAnalysis: '',
+        riskAssessment: '',
+        recommendations: '',
+        futurePlanning: '',
+        message: 'No transaction data found.'
+      });
     }
+
+    const spendingByCategory = {};
+    let totalIncome = 0, totalSpent = 0;
+
+    transactions.forEach(t => {
+      const category = t.type || 'Uncategorized';
+      if (category === 'Income') {
+        totalIncome += t.amount;
+      } else {
+        totalSpent += t.amount;
+        spendingByCategory[category] = (spendingByCategory[category] || 0) + t.amount;
+      }
+    });
+
+    const prompt = `Analyze the user's transactions and give the following insights, separating each section with "###":
+
+1. Transaction Classification
+2. Spending Behavior
+3. Risk Assessment
+4. Recommendations
+5. Future Planning
+
+By Category:
+${Object.entries(spendingByCategory).map(([c, a]) => `- ${c}: $${a}`).join('\n')}
+`;
+
+    const model = genAI.getGenerativeModel({ model: "gemini-1.5-pro" });
+
+    let result;
+    try {
+      result = await model.generateContent(prompt);
+    } catch (error) {
+      if (error.status === 429) {
+        const retryAfter = error?.errorDetails?.find(e => e['@type']?.includes('RetryInfo'))?.retryDelay || '30s';
+        return res.status(429).json({
+          error: 'Rate limit exceeded. Try again later.',
+          retryAfter
+        });
+      }
+      throw error;
+    }
+
+    const text = (await result.response).text();
+
+    const [transactionClassification, behaviorAnalysis, riskAssessment, recommendations, futurePlanning] =
+      text.split('###').map(section => section.trim());
+
+    cooldownMap.set(userId, Date.now()); // Update cooldown timestamp
+
+    res.json({
+      transactionClassification: transactionClassification || '',
+      behaviorAnalysis: behaviorAnalysis || '',
+      riskAssessment: riskAssessment || '',
+      recommendations: recommendations || '',
+      futurePlanning: futurePlanning || ''
+    });
+
+  } catch (error) {
+    console.error('Gemini API Error:', error);
+    res.status(500).json({
+      error: 'Failed to generate insights',
+      details: error.message || 'Unknown error'
+    });
+  }
 }
 
 module.exports = {
-    analyzeSpending
+  analyzeSpending
 };

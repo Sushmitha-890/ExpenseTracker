@@ -11,7 +11,7 @@ const nodemailer = require('nodemailer');
 const multer = require('multer');
 const fs = require('fs');
 const path = require('path');
-const aiController = require('../controller/aiController');
+const aiController = require('../controller/aicontroller');
 
 // Ensure uploads directory exists with absolute path
 const uploadDir = path.join(__dirname, '../uploads');
